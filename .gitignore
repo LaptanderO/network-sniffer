@@ -1,0 +1,41 @@
+# === Сборка ===
+build/
+*.o
+*.obj
+*.out
+*.bin
+
+# === Бинарники ===
+sniffer
+*.exe
+
+# === Отладка ===
+*.dSYM/
+core
+core.*
+vgcore.*
+*.log
+
+# === Дампы трафика ===
+*.pcap
+*.pcapng
+*.cap
+
+# === VS Code ===
+.vscode/ipch/
+.vscode/*.log
+
+# === Временные файлы ===
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# === IDE ===
+.idea/
+*.code-workspace
+
+# === Прочее ===
+tags
+cscope.*
