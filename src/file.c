@@ -1,5 +1,3 @@
-#define _GNU_SOURCE
-
 #include "file.h"
 #include <string.h>
 #include <arpa/inet.h>

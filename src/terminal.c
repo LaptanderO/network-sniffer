@@ -1,5 +1,3 @@
-#define _GNU_SOURCE
-
 #include "terminal.h"
 #include <termios.h>
 #include <unistd.h>

@@ -1,5 +1,3 @@
-#define _GNU_SOURCE
-
 #include "display.h"
 #include "parser.h"
 
@@ -55,9 +53,9 @@ void display_short(const struct packet *pkt)
     const char *proto_color = COL(C_BOLD);
     const char *proto_name  = proto_to_str(pkt->ip_protocol);
 
-    if (pkt->ip_protocol == IPPROTO_TCP_NUM)      proto_color = COL(C_GREEN);
-    else if (pkt->ip_protocol == IPPROTO_UDP_NUM) proto_color = COL(C_BLUE);
-    else if (pkt->ip_protocol == IPPROTO_ICMP_NUM)proto_color = COL(C_YELLOW);
+    if (pkt->ip_protocol == IPPROTO_TCP_NUM)       proto_color = COL(C_GREEN);
+    else if (pkt->ip_protocol == IPPROTO_UDP_NUM)  proto_color = COL(C_BLUE);
+    else if (pkt->ip_protocol == IPPROTO_ICMP_NUM) proto_color = COL(C_YELLOW);
 
     /* Флаги TCP (если TCP) */
     if (pkt->ip_protocol == IPPROTO_TCP_NUM) {
@@ -66,13 +64,13 @@ void display_short(const struct packet *pkt)
         flags_buf[0] = '\0';
     }
 
-    /* Сама строка */
-    printf("%s[#%04u]%s %s %s%-4s%s %s%s:%u%s -> %s%s:%u%s",
-           COL(C_GRAY), pkt->id, RESET,
-           COL(C_GRAY), timebuf, RESET,
-           proto_color, proto_name, RESET,
-           COL(C_CYAN), src_ip, pkt->src_port, RESET,
-           COL(C_CYAN), dst_ip, pkt->dst_port, RESET);
+    /* Сама строка. Каждому %s/%u соответствует СВОЙ аргумент. */
+    printf("%s[#%04u]%s %s%s%s  %s%-4s%s  %s%s:%u%s -> %s%s:%u%s",
+           COL(C_GRAY), pkt->id, RESET,                 // [#0001]
+           COL(C_GRAY), timebuf, RESET,                 // время
+           proto_color, proto_name, RESET,              // протокол
+           COL(C_CYAN), src_ip, pkt->src_port, RESET,   // src_ip:port
+           COL(C_CYAN), dst_ip, pkt->dst_port, RESET);  // dst_ip:port
 
     if (flags_buf[0] != '\0') {
         printf("  %s[%s]%s", COL(C_MAGENTA), flags_buf, RESET);

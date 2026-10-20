@@ -1,5 +1,3 @@
-#define _GNU_SOURCE
-
 #include "capture.h"
 
 #include <stdio.h>
