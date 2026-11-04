@@ -49,6 +49,7 @@ FILE *pcap_open_write(const char *filename)
         fclose(fp);
         return NULL;
     }
+    fflush(fp);
 
     return fp;
 }
