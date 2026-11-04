@@ -78,3 +78,27 @@ help:
 	@echo "  make install-cap  — выдать бинарнику cap_net_raw (запуск без sudo)"
 	@echo "  make uninstall-cap— снять capability"
 	@echo "  make help         — эта справка"
+
+# ============================================================
+#  ТЕСТЫ
+# ============================================================
+
+TESTDIR   = tests
+TEST_BINS = $(BUILDDIR)/test_parser $(BUILDDIR)/test_filter \
+            $(BUILDDIR)/test_buffer $(BUILDDIR)/test_file
+
+# Объектники для тестов (без main.o!)
+TEST_DEPS = $(filter-out $(BUILDDIR)/main.o, $(OBJS))
+
+$(BUILDDIR)/test_%: $(TESTDIR)/test_%.c $(TEST_DEPS) | $(BUILDDIR)
+	$(CC) $(CFLAGS) -I$(TESTDIR) $< $(TEST_DEPS) -o $@ $(LDFLAGS)
+
+test: $(TEST_BINS)
+	@echo "=== Running tests ==="
+	@failed=0; \
+	for t in $(TEST_BINS); do \
+		echo ""; \
+		./$$t || failed=1; \
+	done; \
+	if [ $$failed -eq 1 ]; then echo "❌ SOME TESTS FAILED"; exit 1; \
+	else echo "✅ ALL TESTS PASSED"; fi
