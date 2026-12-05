@@ -1,175 +1,167 @@
 #include "parser.h"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <arpa/inet.h>
-#include <netinet/in.h>
+#include <string.h>
 
-/* =========================================================
- *  Вспомогательные функции (строки)
- * ========================================================= */
+#define ETH_HLEN 14
+#define IP_MIN_HLEN 20
 
-void mac_to_str(const uint8_t mac[6], char *out, size_t outlen)
+int parser_check_length(const packet_t *p, uint32_t need)
 {
-    snprintf(out, outlen, "%02x:%02x:%02x:%02x:%02x:%02x",
-             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return p->caplen >= need;
 }
 
-void ip_to_str(uint32_t ip, char *out, size_t outlen)
+void parser_eth(packet_t *p)
 {
-    /* ip уже в host order (после ntohl) */
-    snprintf(out, outlen, "%u.%u.%u.%u",
-             (ip >> 24) & 0xFF,
-             (ip >> 16) & 0xFF,
-             (ip >>  8) & 0xFF,
-             (ip      ) & 0xFF);
+    memcpy(&p->eth, p->data, sizeof(eth_hdr));
+    p->layers |= LAYER_ETH;
 }
 
-const char *proto_to_str(uint8_t proto)
+int parser_ip(packet_t *p, uint32_t *l4_off)
 {
-    switch (proto) {
-        case IPPROTO_ICMP_NUM: return "ICMP";
-        case IPPROTO_TCP_NUM:  return "TCP";
-        case IPPROTO_UDP_NUM:  return "UDP";
-        default:               return "OTHER";
+    if (!parser_check_length(p, ETH_HLEN + IP_MIN_HLEN)) return PARSE_ERR_IP;
+    uint8_t vihl = p->data[ETH_HLEN];
+    uint32_t ihl = (uint32_t)(vihl & 0x0F) * 4;
+    if ((vihl >> 4) != 4 || ihl < IP_MIN_HLEN) return PARSE_ERR_IP;
+    if (!parser_check_length(p, ETH_HLEN + ihl)) return PARSE_ERR_IP;
+    memcpy(&p->ip, p->data + ETH_HLEN, sizeof(ip_hdr));
+    if (ntohs(p->ip.total_len) < ihl) return PARSE_ERR_IP;
+    p->layers |= LAYER_IP;
+    *l4_off = ETH_HLEN + ihl;
+    return PARSE_OK;
+}
+
+int parser_l4(packet_t *p, uint32_t l4_off)
+{
+    uint32_t hl4 = 0;
+    switch (p->ip.protocol) {
+    case IPPROTO_TCP_N: {
+        if (!parser_check_length(p, l4_off + sizeof(tcp_hdr))) return PARSE_ERR_L4;
+        memcpy(&p->l4.tcp, p->data + l4_off, sizeof(tcp_hdr));
+        hl4 = (uint32_t)(p->l4.tcp.data_off >> 4) * 4;       /* с учётом опций TCP */
+        if (hl4 < sizeof(tcp_hdr) || !parser_check_length(p, l4_off + hl4)) return PARSE_ERR_L4;
+        p->layers |= LAYER_L4;
+        break;
+    }
+    case IPPROTO_UDP_N:
+        if (!parser_check_length(p, l4_off + sizeof(udp_hdr))) return PARSE_ERR_L4;
+        memcpy(&p->l4.udp, p->data + l4_off, sizeof(udp_hdr));
+        if (ntohs(p->l4.udp.length) < sizeof(udp_hdr)) return PARSE_ERR_L4;
+        hl4 = sizeof(udp_hdr);
+        p->layers |= LAYER_L4;
+        break;
+    case IPPROTO_ICMP_N:
+        packet_set_flag(p, PKT_ICMP);
+        break;
+    default:
+        packet_set_flag(p, PKT_OTHER_L4);
+        break;
+    }
+    p->payload_off = (uint16_t)(l4_off + hl4);
+    uint32_t ip_payload = ntohs(p->ip.total_len) - (l4_off - ETH_HLEN) ;
+    ip_payload = ip_payload > hl4 ? ip_payload - hl4 : 0;
+    uint32_t avail = p->caplen > p->payload_off ? p->caplen - p->payload_off : 0;
+    p->payload_len = (uint16_t)(ip_payload < avail ? ip_payload : avail);
+    return PARSE_OK;
+}
+
+void parser_to_host(packet_t *p)
+{
+    if (p->layers & LAYER_ETH)
+        p->eth.ether_type = ntohs(p->eth.ether_type);
+    if (p->layers & LAYER_IP) {
+        p->ip.total_len  = ntohs(p->ip.total_len);
+        p->ip.id         = ntohs(p->ip.id);
+        p->ip.flags_frag = ntohs(p->ip.flags_frag);
+        p->ip.checksum   = ntohs(p->ip.checksum);
+        p->ip.src_addr   = ntohl(p->ip.src_addr);
+        p->ip.dst_addr   = ntohl(p->ip.dst_addr);
+    }
+    if (p->layers & LAYER_L4) {
+        if (p->ip.protocol == IPPROTO_TCP_N) {
+            p->l4.tcp.src_port = ntohs(p->l4.tcp.src_port);
+            p->l4.tcp.dst_port = ntohs(p->l4.tcp.dst_port);
+            p->l4.tcp.seq      = ntohl(p->l4.tcp.seq);
+            p->l4.tcp.ack      = ntohl(p->l4.tcp.ack);
+            p->l4.tcp.window   = ntohs(p->l4.tcp.window);
+            p->l4.tcp.checksum = ntohs(p->l4.tcp.checksum);
+            p->l4.tcp.urg_ptr  = ntohs(p->l4.tcp.urg_ptr);
+        } else {
+            p->l4.udp.src_port = ntohs(p->l4.udp.src_port);
+            p->l4.udp.dst_port = ntohs(p->l4.udp.dst_port);
+            p->l4.udp.length   = ntohs(p->l4.udp.length);
+            p->l4.udp.checksum = ntohs(p->l4.udp.checksum);
+        }
     }
 }
 
-const char *tcp_flags_to_str(uint8_t flags, char *buf, size_t buflen)
+static uint8_t app_by_port(uint16_t port)
 {
-    buf[0] = '\0';
-    size_t off = 0;
-
-    #define APPEND(name, bit) \
-        do { \
-            if (flags & (bit)) { \
-                int w = snprintf(buf + off, buflen - off, "%s%s", \
-                                 (off > 0) ? ", " : "", (name)); \
-                if (w > 0) off += (size_t)w; \
-            } \
-        } while (0)
-
-    APPEND("FIN", TCP_FLAG_FIN);
-    APPEND("SYN", TCP_FLAG_SYN);
-    APPEND("RST", TCP_FLAG_RST);
-    APPEND("PSH", TCP_FLAG_PSH);
-    APPEND("ACK", TCP_FLAG_ACK);
-    APPEND("URG", TCP_FLAG_URG);
-    APPEND("ECE", TCP_FLAG_ECE);
-    APPEND("CWR", TCP_FLAG_CWR);
-
-    #undef APPEND
-
-    if (off == 0) {
-        snprintf(buf, buflen, "none");
+    switch (port) {
+    case 80: case 8080: return APP_HTTP;
+    case 443:           return APP_HTTPS;
+    case 53:            return APP_DNS;
+    case 22:            return APP_SSH;
+    case 21:            return APP_FTP;
+    case 25: case 587:  return APP_SMTP;
+    case 23:            return APP_TELNET;
+    case 123:           return APP_NTP;
+    case 67: case 68:   return APP_DHCP;
+    default:            return APP_NONE;
     }
-    return buf;
 }
 
-/* =========================================================
- *  Основная функция: parse_packet
- * ========================================================= */
-
-int parse_packet(const uint8_t *raw, uint32_t length, struct packet *pkt)
+void parser_detect_app(packet_t *p)
 {
-    if (raw == NULL || pkt == NULL) {
-        return -1;
+    p->app_proto = APP_NONE;
+    if (!(p->layers & LAYER_L4)) return;
+    uint16_t sp, dp;
+    if (p->ip.protocol == IPPROTO_TCP_N) { sp = p->l4.tcp.src_port; dp = p->l4.tcp.dst_port; }
+    else                                  { sp = p->l4.udp.src_port; dp = p->l4.udp.dst_port; }
+    uint8_t a = app_by_port(dp);
+    p->app_proto = a != APP_NONE ? a : app_by_port(sp);
+}
+
+int parser_parse(packet_t *p)
+{
+    p->layers = 0;
+    p->flags &= PKT_TRUNCATED;                 /* признак усечения ставит Захватчик */
+    p->app_proto = APP_NONE;
+    p->payload_off = p->payload_len = 0;
+    memset(&p->eth, 0, sizeof(p->eth));
+    memset(&p->ip, 0, sizeof(p->ip));
+    memset(&p->l4, 0, sizeof(p->l4));
+
+    if (!parser_check_length(p, ETH_HLEN)) return PARSE_ERR_ETH;      /* Е1 */
+    parser_eth(p);
+
+    if (ntohs(p->eth.ether_type) != ETHERTYPE_IPV4) {                /* А1: не IPv4 */
+        packet_set_flag(p, PKT_NOT_IPV4);
+        p->payload_off = ETH_HLEN;
+        p->payload_len = (uint16_t)(p->caplen - ETH_HLEN);
+        parser_to_host(p);
+        return PARSE_OK;
     }
 
-    /* --- 1. Ethernet (14 байт) --- */
-    if (length < sizeof(struct eth_header)) {
-        return -1;
+    uint32_t l4_off = 0;
+    int rc = parser_ip(p, &l4_off);                                  /* Е2 */
+    if (rc != PARSE_OK) return rc;
+
+    uint16_t ff = ntohs(p->ip.flags_frag);
+    if (ff & 0x1FFF) {                                               /* А4: непервый фрагмент */
+        packet_set_flag(p, PKT_FRAGMENT);
+        p->payload_off = (uint16_t)l4_off;
+        uint32_t ip_payload = ntohs(p->ip.total_len) - (l4_off - ETH_HLEN);
+        uint32_t avail = p->caplen > l4_off ? p->caplen - l4_off : 0;
+        p->payload_len = (uint16_t)(ip_payload < avail ? ip_payload : avail);
+        parser_to_host(p);
+        return PARSE_OK;
     }
-    const struct eth_header *eth = (const struct eth_header *)raw;
+    if (ff & 0x2000) packet_set_flag(p, PKT_FRAG_FIRST);            /* первый фрагмент */
 
-    memcpy(pkt->src_mac, eth->src_mac, 6);
-    memcpy(pkt->dst_mac, eth->dst_mac, 6);
-    pkt->ether_type = ntohs(eth->ether_type);
-    pkt->length     = length;
-    pkt->raw_data   = raw;
-    pkt->raw_length = length;
-
-    /* Не IPv4 — не наш случай (для базовой версии) */
-    if (pkt->ether_type != ETHERTYPE_IPV4) {
-        return -1;
-    }
-
-    /* --- 2. IPv4 --- */
-    const uint8_t *ip_ptr = raw + sizeof(struct eth_header);
-    uint32_t ip_remain    = length - sizeof(struct eth_header);
-
-    if (ip_remain < sizeof(struct ip_header)) {
-        return -1;
-    }
-    const struct ip_header *ip = (const struct ip_header *)ip_ptr;
-
-    /* IHL = длина IP-заголовка в 32-битных словах */
-    uint8_t ihl = (ip->version_ihl & 0x0F) * 4;
-    if (ihl < 20 || ip_remain < ihl) {
-        return -1;
-    }
-
-    pkt->src_ip         = ntohl(ip->src_ip);
-    pkt->dst_ip         = ntohl(ip->dst_ip);
-    pkt->ip_protocol    = ip->protocol;
-    pkt->ttl            = ip->ttl;
-    pkt->ip_total_length= ntohs(ip->total_length);
-
-    /* Указатель на транспортный уровень (TCP/UDP) */
-    const uint8_t *l4_ptr = ip_ptr + ihl;
-    uint32_t l4_remain    = ip_remain - ihl;
-
-    /* Значения по умолчанию — если протокол не TCP/UDP */
-    pkt->src_port       = 0;
-    pkt->dst_port       = 0;
-    pkt->tcp_flags      = 0;
-    pkt->payload        = l4_ptr;
-    pkt->payload_length = l4_remain;
-
-    /* --- 3. TCP --- */
-    if (pkt->ip_protocol == IPPROTO_TCP_NUM) {
-        if (l4_remain < sizeof(struct tcp_header)) {
-            return -1;
-        }
-        const struct tcp_header *tcp = (const struct tcp_header *)l4_ptr;
-
-        pkt->src_port  = ntohs(tcp->src_port);
-        pkt->dst_port  = ntohs(tcp->dst_port);
-        pkt->tcp_flags = tcp->flags;
-
-        uint8_t data_offset = (tcp->data_offset & 0xF0) >> 4;
-        uint32_t tcp_hdr_len = data_offset * 4;
-        if (tcp_hdr_len < 20 || l4_remain < tcp_hdr_len) {
-            return -1;
-        }
-
-        pkt->payload        = l4_ptr + tcp_hdr_len;
-        pkt->payload_length = l4_remain - tcp_hdr_len;
-    }
-    /* --- 4. UDP --- */
-    else if (pkt->ip_protocol == IPPROTO_UDP_NUM) {
-        if (l4_remain < sizeof(struct udp_header)) {
-            return -1;
-        }
-        const struct udp_header *udp = (const struct udp_header *)l4_ptr;
-
-        pkt->src_port = ntohs(udp->src_port);
-        pkt->dst_port = ntohs(udp->dst_port);
-
-        uint32_t udp_len = ntohs(udp->length);
-        uint32_t data_len = (udp_len >= 8) ? (udp_len - 8) : 0;
-        if (data_len > l4_remain - 8) {
-            data_len = l4_remain - 8;
-        }
-        pkt->payload        = l4_ptr + 8;
-        pkt->payload_length = data_len;
-    }
-    /* --- 5. ICMP и прочее: payload = всё после IP --- */
-    else {
-        pkt->payload        = l4_ptr;
-        pkt->payload_length = l4_remain;
-    }
-
-    return 0;
+    rc = parser_l4(p, l4_off);                                       /* Е3, А2, А3 */
+    if (rc != PARSE_OK) return rc;
+    parser_to_host(p);
+    parser_detect_app(p);
+    return PARSE_OK;
 }

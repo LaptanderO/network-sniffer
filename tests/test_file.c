@@ -1,51 +1,33 @@
 #include "test.h"
 #include "../src/file.h"
-#include "../src/packet.h"
 #include <sys/stat.h>
 
-int main(void) {
+int main(void)
+{
     printf("Running: test_file\n");
-
-    const char *filename = "/tmp/test_output.pcap";
-
-    /* 1. Открытие файла */
-    FILE *fp = pcap_open_write(filename);
-    ASSERT_TRUE(fp != NULL, "open for write");
-
-    fflush(fp);
-
-    /* 2. Проверка Global Header (первые 24 байта) */
+    const char *path = "/tmp/test_output_sniffer.pcap";
+    file_t f; packet_t p; pcap_rec_header rh;
+    memset(&p, 0, sizeof(p));
+    p.caplen = p.orig_len = 64;
+    p.timestamp.tv_sec = 1700000000; p.timestamp.tv_usec = 123456;
+    memset(p.data, 0x5A, p.caplen);
+    ASSERT_EQ_INT(file_open(&f, path), 0, "file opens");
+    ASSERT_EQ_INT(file_write_header(&f), 0, "pcap global header written");
+    file_make_record(&p, &rh);
+    ASSERT_EQ_INT(file_write_record(&f, &rh, p.data), 0, "packet record written");
+    ASSERT_EQ_INT(file_close(&f), 0, "file closes");
     struct stat st;
-    stat(filename, &st);
-    ASSERT_EQ_INT(st.st_size, 24, "file has 24-byte header");
-
-    /* 3. Запись пакета */
-    uint8_t data[64] = {0};
-    struct packet pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    pkt.raw_data = data;
-    pkt.raw_length = 64;
-    pkt.timestamp.tv_sec = 1700000000;
-    pkt.timestamp.tv_usec = 123456;
-
-    int ret = pcap_write_packet(fp, &pkt);
-    ASSERT_EQ_INT(ret, 0, "write packet OK");
-
-    pcap_close(fp);
-
-    /* 4. Проверка размера (24 + 16 + 64 = 104) */
-    stat(filename, &st);
-    ASSERT_EQ_INT(st.st_size, 104, "file size after 1 packet = 104");
-
-    /* 5. Проверка магии через fread */
-    fp = fopen(filename, "rb");
-    ASSERT_TRUE(fp != NULL, "reopen");
-    uint32_t magic = 0;
-    size_t n = fread(&magic, 1, 4, fp);
-    fclose(fp);
-    ASSERT_EQ_INT(n, 4, "read magic");
-    ASSERT_EQ_INT(magic, 0xa1b2c3d4, "magic correct");
-
-    remove(filename);
+    ASSERT_EQ_INT(stat(path, &st), 0, "file exists");
+    ASSERT_EQ_INT(st.st_size, 24 + 16 + 64, "pcap file has expected size");
+    ASSERT_EQ_INT(st.st_mode & 0777, 0600, "file permissions are restricted to owner");
+    FILE *fp = fopen(path, "rb");
+    ASSERT_TRUE(fp != NULL, "file can be reopened");
+    if (fp) {
+        uint32_t magic = 0;
+        ASSERT_EQ_INT(fread(&magic, 1, sizeof(magic), fp), sizeof(magic), "magic read");
+        ASSERT_EQ_INT(magic, PCAP_MAGIC, "pcap magic matches host-endian format");
+        fclose(fp);
+    }
+    remove(path);
     TEST_SUMMARY();
 }

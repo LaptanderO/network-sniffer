@@ -1,112 +1,115 @@
 #include "capture.h"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include <arpa/inet.h>
 #include <errno.h>
+#include <linux/if_packet.h>
+#include <net/ethernet.h>
+#include <net/if.h>
+#include <poll.h>
+#include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
-#include <sys/socket.h>
-#include <sys/ioctl.h>
+static capture_t *g_cap_for_signal;
 
-#include <net/if.h>
-#include <net/ethernet.h>
-#include <linux/if_packet.h>
-#include <arpa/inet.h>
-
-/* ---------------------------------------------------------------
- * Внутренняя функция: привязать сокет к конкретному интерфейсу.
- * --------------------------------------------------------------- */
-static int bind_to_interface(int sock, const char *iface)
+static void on_signal(int sig)
 {
-    unsigned int ifindex = if_nametoindex(iface);
-    if (ifindex == 0) {
-        fprintf(stderr, "capture: unknown interface '%s'\n", iface);
-        return -1;
-    }
+    (void)sig;
+    if (g_cap_for_signal) atomic_store_explicit(&g_cap_for_signal->interrupted, 1, memory_order_relaxed);
+}
 
-    struct sockaddr_ll sll;
-    memset(&sll, 0, sizeof(sll));
-    sll.sll_family   = AF_PACKET;
-    sll.sll_protocol = htons(ETH_P_ALL);
-    sll.sll_ifindex  = (int)ifindex;
+void capture_install_signals(capture_t *c)
+{
+    g_cap_for_signal = c;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+}
 
-    if (bind(sock, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
-        fprintf(stderr, "capture: bind(%s): %s\n", iface, strerror(errno));
-        return -1;
-    }
+void capture_init(capture_t *c)
+{
+    c->sock_fd = -1;
+    c->promisc = 0;
+    atomic_init(&c->interrupted, 0);
+}
+
+int capture_open(capture_t *c)
+{
+    int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (fd < 0) return -1;
+    c->sock_fd = fd;
     return 0;
 }
 
-/* ---------------------------------------------------------------
- * capture_init: открыть raw-сокет и (опционально) привязать к iface.
- * --------------------------------------------------------------- */
-int capture_init(const char *iface)
+int capture_bind(capture_t *c, const char *iface)
 {
-    /* AF_PACKET + SOCK_RAW + ETH_P_ALL — ловим ВСЁ, что приходит. */
-    int sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-    if (sock < 0) {
-        fprintf(stderr, "capture: socket(AF_PACKET): %s\n", strerror(errno));
-        return -1;
-    }
-
-    /* Увеличиваем буфер приёма, чтобы не терять пакеты при всплесках. */
-    int rcvbuf = 4 * 1024 * 1024; /* 4 МиБ */
-    if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) < 0) {
-        /* Не критично — просто предупреждение. */
-        fprintf(stderr, "capture: warning: SO_RCVBUF: %s\n", strerror(errno));
-    }
-
-    /* Если указан интерфейс — привязываемся к нему. */
-    if (iface != NULL) {
-        if (bind_to_interface(sock, iface) < 0) {
-            close(sock);
-            return -1;
-        }
-    }
-
-    return sock;
-}
-
-/* ---------------------------------------------------------------
- * capture_recv: прочитать один кадр.
- * --------------------------------------------------------------- */
-int capture_recv(int sock, struct raw_frame *frame)
-{
-    if (frame == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
-
     struct sockaddr_ll sll;
-    socklen_t sll_len = sizeof(sll);
-
-    ssize_t n = recvfrom(sock,
-                         frame->data,
-                         CAPTURE_MAX_FRAME,
-                         0,
-                         (struct sockaddr *)&sll,
-                         &sll_len);
-    if (n < 0) {
-        /* EINTR — прервали сигналом (Ctrl+C). Не ошибка. */
-        if (errno == EINTR) {
-            return -1;
-        }
-        fprintf(stderr, "capture: recvfrom: %s\n", strerror(errno));
-        return -1;
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(ETH_P_ALL);
+    if (iface && iface[0]) {
+        sll.sll_ifindex = (int)if_nametoindex(iface);
+        if (sll.sll_ifindex == 0) { errno = ENODEV; return -1; }
     }
-
-    frame->length  = (size_t)n;
-    frame->ifindex = sll.sll_ifindex;
-    return (int)n;
+    return bind(c->sock_fd, (struct sockaddr *)&sll, sizeof(sll));
 }
 
-/* ---------------------------------------------------------------
- * capture_close: закрыть сокет.
- * --------------------------------------------------------------- */
-void capture_close(int sock)
+int capture_set_promisc(capture_t *c, const char *iface)
 {
-    if (sock >= 0) {
-        close(sock);
+    if (!iface || !iface[0]) { errno = ENOTSUP; return -1; }   /* для всех интерфейсов не задаётся */
+    struct packet_mreq mr;
+    memset(&mr, 0, sizeof(mr));
+    mr.mr_ifindex = (int)if_nametoindex(iface);
+    mr.mr_type = PACKET_MR_PROMISC;
+    if (mr.mr_ifindex == 0) { errno = ENODEV; return -1; }
+    if (setsockopt(c->sock_fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mr, sizeof(mr)) < 0) return -1;
+    c->promisc = 1;
+    return 0;
+}
+
+int capture_attach_filter(capture_t *c, const filter_t *f)
+{
+    if (!f->active) return 0;
+    return setsockopt(c->sock_fd, SOL_SOCKET, SO_ATTACH_FILTER, &f->bpf_prog, sizeof(f->bpf_prog));
+}
+
+int capture_read(capture_t *c, packet_t *out, int timeout_ms)
+{
+    struct pollfd pfd = { .fd = c->sock_fd, .events = POLLIN };
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr == 0) return CAP_READ_TIMEOUT;
+    if (pr < 0) return errno == EINTR ? CAP_READ_TIMEOUT : CAP_READ_ERROR;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return CAP_READ_IFDOWN;
+
+    static __thread uint8_t frame[65536];
+    ssize_t n = recvfrom(c->sock_fd, frame, sizeof(frame), 0, NULL, NULL);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN) return CAP_READ_TIMEOUT;
+        if (errno == ENETDOWN || errno == ENXIO || errno == ENODEV) return CAP_READ_IFDOWN;
+        return CAP_READ_ERROR;
     }
+    memset(out, 0, offsetof(packet_t, data));
+    gettimeofday(&out->timestamp, NULL);
+    out->orig_len = (uint32_t)n;
+    out->caplen = (uint32_t)n;
+    packet_truncate(out, MAX_PACKET_SIZE);                     /* А3: усечение с признаком */
+    memcpy(out->data, frame, out->caplen);
+    return CAP_READ_PACKET;
+}
+
+uint32_t capture_kernel_drops(const capture_t *c)
+{
+    struct tpacket_stats st;
+    socklen_t len = sizeof(st);
+    if (getsockopt(c->sock_fd, SOL_PACKET, PACKET_STATISTICS, &st, &len) < 0) return 0;
+    return st.tp_drops;
+}
+
+void capture_close(capture_t *c)
+{
+    if (c->sock_fd >= 0) close(c->sock_fd);
+    c->sock_fd = -1;
 }

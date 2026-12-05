@@ -1,80 +1,110 @@
 #include "buffer.h"
-#include <stdio.h>
+
+#include <stdlib.h>
 #include <string.h>
 
-void buffer_init(struct ring_buffer *rb)
+ring_buffer_t *buffer_create(uint32_t capacity)
 {
-    if (rb == NULL) return;
-    memset(rb, 0, sizeof(struct ring_buffer));
-    rb->next_id = 1; /* Пакеты нумеруются с 1 */
+    if (capacity == 0) return NULL;
+    ring_buffer_t *rb = calloc(1, sizeof(*rb));
+    if (!rb) return NULL;
+    rb->slots = calloc(capacity, sizeof(packet_t));   /* страницы выделяются по мере использования */
+    if (!rb->slots) { free(rb); return NULL; }
+    rb->capacity = capacity;
+    pthread_mutex_init(&rb->lock, NULL);
+    pthread_cond_init(&rb->not_empty, NULL);
+    return rb;
 }
 
-uint32_t buffer_add(struct ring_buffer *rb, const struct packet *pkt)
+void buffer_destroy(ring_buffer_t *rb)
 {
-    if (rb == NULL || pkt == NULL) return 0;
+    if (!rb) return;
+    pthread_cond_destroy(&rb->not_empty);
+    pthread_mutex_destroy(&rb->lock);
+    free(rb->slots);
+    free(rb);
+}
 
-    /* Берем текущий слот (по кругу) */
-    struct buffer_slot *slot = &rb->slots[rb->head];
-
-    /* 1. Копируем сырые данные */
-    if (pkt->raw_length > MAX_PACKET_SIZE) {
-        return 0; /* Слишком большой пакет (не должно случиться) */
-    }
-    memcpy(slot->data, pkt->raw_data, pkt->raw_length);
-
-    /* 2. Копируем структуру пакета */
-    slot->pkt = *pkt;
-    slot->pkt.id = rb->next_id++; /* Присваиваем новый ID */
-
-    /* 3. ВАЖНО: Пересчитываем указатели на данные внутри слота */
-    /* Вычисляем смещение payload относительно начала raw_data */
-    if (pkt->payload != NULL && pkt->raw_data != NULL) {
-        ptrdiff_t offset = pkt->payload - pkt->raw_data;
-        slot->pkt.payload = slot->data + offset;
-    } else {
-        slot->pkt.payload = NULL;
-    }
-    slot->pkt.raw_data = slot->data; /* Теперь raw_data указывает на копию */
-
-    /* 4. Помечаем слот как валидный */
-    slot->valid = 1;
-
-    /* 5. Двигаем голову и счетчик */
-    rb->head = (rb->head + 1) % RING_BUFFER_SIZE;
-    if (rb->count < RING_BUFFER_SIZE) {
+int buffer_add(ring_buffer_t *rb, const packet_t *p)
+{
+    int overwritten = 0;
+    pthread_mutex_lock(&rb->lock);
+    rb->slots[rb->head] = *p;
+    rb->slots[rb->head].number = 0;                  /* новый пакет ещё не выводился */
+    rb->head = (rb->head + 1) % rb->capacity;
+    if (rb->count < rb->capacity) {
         rb->count++;
+    } else {                                         /* заполнен: потерян самый старый непрочитанный */
+        rb->tail = (rb->tail + 1) % rb->capacity;
+        overwritten = 1;
     }
-
-    return slot->pkt.id;
+    pthread_cond_signal(&rb->not_empty);
+    pthread_mutex_unlock(&rb->lock);
+    return overwritten;
 }
 
-struct packet *buffer_get(struct ring_buffer *rb, uint32_t id)
+int buffer_extract(ring_buffer_t *rb, packet_t *out, uint32_t *slot)
 {
-    if (rb == NULL || rb->count == 0) return NULL;
-
-    /* Проверяем, не устарел ли пакет (вышел за пределы кольца) */
-    uint32_t oldest_id = rb->next_id - rb->count;
-    if (id < oldest_id || id >= rb->next_id) {
-        return NULL; /* Такого пакета у нас уже нет */
+    pthread_mutex_lock(&rb->lock);
+    while (rb->count == 0 && !rb->closed)
+        pthread_cond_wait(&rb->not_empty, &rb->lock);
+    if (rb->count == 0) {                            /* закрыт и пуст */
+        pthread_mutex_unlock(&rb->lock);
+        return 0;
     }
-
-    /* Вычисляем индекс в массиве */
-    /* (id - 1) - это абсолютный порядковый номер, берем остаток */
-    int idx = (id - 1) % RING_BUFFER_SIZE;
-
-    if (!rb->slots[idx].valid) return NULL;
-
-    /* Возвращаем указатель на структуру в слоте */
-    return &rb->slots[idx].pkt;
+    uint32_t idx = rb->tail;
+    *out = rb->slots[idx];
+    if (slot) *slot = idx;
+    rb->tail = (rb->tail + 1) % rb->capacity;
+    rb->count--;
+    pthread_mutex_unlock(&rb->lock);
+    return 1;
 }
 
-void buffer_free(struct ring_buffer *rb)
+int buffer_is_full(ring_buffer_t *rb)
 {
-    if (rb == NULL) return;
-    /*
-     * Нам не нужно освобождать память для каждого слота,
-     * так как массив фиксированного размера,
-     * но полезно обнулить для порядка.
-     */
-    memset(rb, 0, sizeof(struct ring_buffer));
+    pthread_mutex_lock(&rb->lock);
+    int full = (rb->count == rb->capacity);
+    pthread_mutex_unlock(&rb->lock);
+    return full;
+}
+
+int buffer_set_number(ring_buffer_t *rb, uint32_t slot, const packet_t *orig, uint32_t number)
+{
+    int rc = -1;
+    if (slot >= rb->capacity) return -1;
+    pthread_mutex_lock(&rb->lock);
+    packet_t *s = &rb->slots[slot];
+    if (s->number == 0 && s->caplen == orig->caplen &&
+        s->timestamp.tv_sec == orig->timestamp.tv_sec &&
+        s->timestamp.tv_usec == orig->timestamp.tv_usec) {
+        s->number = number;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&rb->lock);
+    return rc;
+}
+
+int buffer_find(ring_buffer_t *rb, uint32_t number, packet_t *out)
+{
+    int found = 0;
+    if (number == 0) return 0;
+    pthread_mutex_lock(&rb->lock);
+    for (uint32_t i = 0; i < rb->capacity; i++) {
+        if (rb->slots[i].number == number) {
+            *out = rb->slots[i];
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&rb->lock);
+    return found;
+}
+
+void buffer_close(ring_buffer_t *rb)
+{
+    pthread_mutex_lock(&rb->lock);
+    rb->closed = 1;
+    pthread_cond_broadcast(&rb->not_empty);
+    pthread_mutex_unlock(&rb->lock);
 }

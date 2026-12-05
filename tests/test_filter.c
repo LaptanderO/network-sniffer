@@ -1,55 +1,29 @@
 #include "test.h"
 #include "../src/filter.h"
-#include "../src/packet.h"
 
-int main(void) {
+int main(void)
+{
     printf("Running: test_filter\n");
-
-    struct packet pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    pkt.ip_protocol = IPPROTO_TCP_NUM;
-    pkt.src_port = 54321;
-    pkt.dst_port = 80;
-
-    struct filter_config cfg;
-
-    /* 1. Без фильтров — пропускает */
-    cfg.protocol = NULL;
-    cfg.port = -1;
-    ASSERT_EQ_INT(filter_match(&pkt, &cfg), 1, "no filter passes");
-
-    /* 2. Фильтр TCP — пропускает */
-    cfg.protocol = "tcp";
-    ASSERT_EQ_INT(filter_match(&pkt, &cfg), 1, "tcp filter passes TCP");
-
-    /* 3. Фильтр UDP — отбрасывает */
-    cfg.protocol = "udp";
-    ASSERT_EQ_INT(filter_match(&pkt, &cfg), 0, "udp filter rejects TCP");
-
-    /* 4. Фильтр порта 80 — пропускает (dst) */
-    cfg.protocol = NULL;
-    cfg.port = 80;
-    ASSERT_EQ_INT(filter_match(&pkt, &cfg), 1, "port 80 matches dst");
-
-    /* 5. Фильтр порта 54321 — пропускает (src) */
-    cfg.port = 54321;
-    ASSERT_EQ_INT(filter_match(&pkt, &cfg), 1, "port 54321 matches src");
-
-    /* 6. Фильтр порта 22 — отбрасывает */
-    cfg.port = 22;
-    ASSERT_EQ_INT(filter_match(&pkt, &cfg), 0, "port 22 rejects");
-
-    /* 7. UDP-пакет с фильтром по порту */
-    pkt.ip_protocol = IPPROTO_UDP_NUM;
-    pkt.src_port = 53;
-    pkt.dst_port = 12345;
-    cfg.port = 53;
-    ASSERT_EQ_INT(filter_match(&pkt, &cfg), 1, "UDP port 53 matches");
-
-    /* 8. ICMP с фильтром по порту — отбрасывает */
-    pkt.ip_protocol = IPPROTO_ICMP_NUM;
-    cfg.port = 80;
-    ASSERT_EQ_INT(filter_match(&pkt, &cfg), 0, "ICMP rejects port filter");
-
+    config_t cfg; packet_t p; char err[128];
+    memset(&cfg, 0, sizeof(cfg)); memset(&p, 0, sizeof(p));
+    p.layers = LAYER_ETH | LAYER_IP | LAYER_L4;
+    p.ip.protocol = IPPROTO_TCP_N;
+    p.ip.src_addr = 0xC0A8010A; p.ip.dst_addr = 0x5DB8D822;
+    p.l4.tcp.src_port = 54321; p.l4.tcp.dst_port = 80;
+    ASSERT_EQ_INT(filter_match(&cfg, &p), 1, "no filter passes packet");
+    strcpy(cfg.filter_proto, "tcp");
+    ASSERT_EQ_INT(filter_match(&cfg, &p), 1, "TCP filter passes TCP");
+    strcpy(cfg.filter_proto, "udp");
+    ASSERT_EQ_INT(filter_match(&cfg, &p), 0, "UDP filter rejects TCP");
+    strcpy(cfg.filter_proto, "tcp"); cfg.filter_port = 80;
+    ASSERT_EQ_INT(filter_match(&cfg, &p), 1, "destination port matches");
+    cfg.filter_port = 22;
+    ASSERT_EQ_INT(filter_match(&cfg, &p), 0, "unmatched port rejected");
+    cfg.filter_port = 0; cfg.filter_ip = 0xC0A8010A;
+    ASSERT_EQ_INT(filter_match(&cfg, &p), 1, "source IP matches");
+    cfg.filter_ip = 0x01010101;
+    ASSERT_EQ_INT(filter_match(&cfg, &p), 0, "unmatched IP rejected");
+    strcpy(cfg.filter_proto, "icmp"); cfg.filter_port = 80;
+    ASSERT_EQ_INT(filter_check_conditions(&cfg, err, sizeof(err)), -1, "ICMP with port filter rejected during validation");
     TEST_SUMMARY();
 }

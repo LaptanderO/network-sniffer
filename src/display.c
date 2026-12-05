@@ -1,200 +1,264 @@
 #include "display.h"
-#include "parser.h"
 
+#include <arpa/inet.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <ctype.h>
+#include <unistd.h>
 
-/* =========================================================
- *  ANSI-цвета
- * ========================================================= */
-#define C_RESET   "\033[0m"
-#define C_RED     "\033[31m"
-#define C_GREEN   "\033[32m"
-#define C_YELLOW  "\033[33m"
-#define C_BLUE    "\033[34m"
-#define C_MAGENTA "\033[35m"
-#define C_CYAN    "\033[36m"
-#define C_GRAY    "\033[90m"
-#define C_BOLD    "\033[1m"
+#define PAYLOAD_PREVIEW 256
 
-static int g_color = 1;
+static int g_color;
 
-void display_set_color(int enabled)
+#define C_RESET  (g_color ? "\033[0m"  : "")
+#define C_GRAY   (g_color ? "\033[90m" : "")
+#define C_GREEN  (g_color ? "\033[32m" : "")
+#define C_CYAN   (g_color ? "\033[36m" : "")
+#define C_PINK   (g_color ? "\033[35m" : "")
+#define C_BOLD   (g_color ? "\033[1m"  : "")
+
+void console_set_color(int on) { g_color = on; }
+
+void console_init(console_t *c)
 {
-    g_color = enabled ? 1 : 0;
+    memset(c, 0, sizeof(*c));
+    c->next_number = 1;
+    atomic_init(&c->available, 1);
+    atomic_init(&c->paused, 0);
+    pthread_mutex_init(&c->lock, NULL);
+    g_color = isatty(STDOUT_FILENO);
 }
 
-/* Макрос для цветного вывода (если цвет выключен — пустая строка) */
-#define COL(c) (g_color ? (c) : "")
-#define RESET  (g_color ? C_RESET : "")
+void console_destroy(console_t *c) { pthread_mutex_destroy(&c->lock); }
 
-/* =========================================================
- *  Краткий вывод (одна строка на пакет)
- * ========================================================= */
-void display_short(const struct packet *pkt)
+uint32_t console_assign_number(console_t *c)
 {
-    char src_ip[16], dst_ip[16];
-    char flags_buf[64];
-
-    ip_to_str(pkt->src_ip, src_ip, sizeof(src_ip));
-    ip_to_str(pkt->dst_ip, dst_ip, sizeof(dst_ip));
-
-    /* Время: HH:MM:SS.microsecond */
-    char timebuf[32];
-    struct tm tm;
-    localtime_r(&pkt->timestamp.tv_sec, &tm);
-    snprintf(timebuf, sizeof(timebuf), "%02d:%02d:%02d.%06ld",
-             tm.tm_hour, tm.tm_min, tm.tm_sec,
-             (long)pkt->timestamp.tv_usec);
-
-    /* Цвет по протоколу */
-    const char *proto_color = COL(C_BOLD);
-    const char *proto_name  = proto_to_str(pkt->ip_protocol);
-
-    if (pkt->ip_protocol == IPPROTO_TCP_NUM)       proto_color = COL(C_GREEN);
-    else if (pkt->ip_protocol == IPPROTO_UDP_NUM)  proto_color = COL(C_BLUE);
-    else if (pkt->ip_protocol == IPPROTO_ICMP_NUM) proto_color = COL(C_YELLOW);
-
-    /* Флаги TCP (если TCP) */
-    if (pkt->ip_protocol == IPPROTO_TCP_NUM) {
-        tcp_flags_to_str(pkt->tcp_flags, flags_buf, sizeof(flags_buf));
-    } else {
-        flags_buf[0] = '\0';
-    }
-
-    /* Сама строка. Каждому %s/%u соответствует СВОЙ аргумент. */
-    printf("%s[#%04u]%s %s%s%s  %s%-4s%s  %s%s:%u%s -> %s%s:%u%s",
-           COL(C_GRAY), pkt->id, RESET,                 // [#0001]
-           COL(C_GRAY), timebuf, RESET,                 // время
-           proto_color, proto_name, RESET,              // протокол
-           COL(C_CYAN), src_ip, pkt->src_port, RESET,   // src_ip:port
-           COL(C_CYAN), dst_ip, pkt->dst_port, RESET);  // dst_ip:port
-
-    if (flags_buf[0] != '\0') {
-        printf("  %s[%s]%s", COL(C_MAGENTA), flags_buf, RESET);
-    }
-
-    printf("  %slen=%u%s\n",
-           COL(C_GRAY), pkt->ip_total_length, RESET);
+    pthread_mutex_lock(&c->lock);
+    uint32_t n = c->next_number++;
+    pthread_mutex_unlock(&c->lock);
+    return n;
 }
 
-/* =========================================================
- *  HEX-дамп payload
- * ========================================================= */
-static void hexdump(const uint8_t *data, uint32_t len, uint32_t max)
+uint32_t console_last_number(console_t *c)
 {
-    uint32_t limit = (len > max) ? max : len;
+    pthread_mutex_lock(&c->lock);
+    uint32_t n = c->next_number - 1;
+    pthread_mutex_unlock(&c->lock);
+    return n;
+}
 
-    for (uint32_t off = 0; off < limit; off += 16) {
-        /* Адрес */
-        printf("  %s%04x%s  ", COL(C_GRAY), off, RESET);
+const char *mac_to_str(const uint8_t *m, char *buf, size_t n)
+{
+    snprintf(buf, n, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+    return buf;
+}
 
-        /* 16 байт в HEX */
-        for (uint32_t i = 0; i < 16; i++) {
-            if (off + i < limit) {
-                printf("%02x ", data[off + i]);
-            } else {
-                printf("   ");
-            }
-            if (i == 7) printf(" ");
+const char *ip_to_str(uint32_t a, char *buf, size_t n)
+{
+    snprintf(buf, n, "%u.%u.%u.%u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255);
+    return buf;
+}
+
+const char *proto_to_str(uint8_t proto)
+{
+    switch (proto) {
+    case IPPROTO_ICMP_N: return "ICMP";
+    case IPPROTO_TCP_N:  return "TCP";
+    case IPPROTO_UDP_N:  return "UDP";
+    default:             return "IP";
+    }
+}
+
+const char *app_proto_name(uint8_t app)
+{
+    static const char *names[APP_COUNT] = { "", "HTTP", "HTTPS", "DNS", "SSH", "FTP", "SMTP", "Telnet", "NTP", "DHCP" };
+    return app < APP_COUNT ? names[app] : "";
+}
+
+const char *tcp_flags_to_str(uint8_t f, char *buf, size_t n)
+{
+    static const struct { uint8_t bit; const char *name; } t[] = {
+        { TCP_FLAG_SYN, "SYN" }, { TCP_FLAG_FIN, "FIN" }, { TCP_FLAG_RST, "RST" },
+        { TCP_FLAG_PSH, "PSH" }, { TCP_FLAG_ACK, "ACK" }, { TCP_FLAG_URG, "URG" } };
+    size_t len = 0;
+    buf[0] = '\0';
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        if (f & t[i].bit) {
+            int w = snprintf(buf + len, n - len, "%s%s", len ? ", " : "", t[i].name);
+            if (w < 0 || (size_t)w >= n - len) break;
+            len += (size_t)w;
         }
-
-        printf(" ");
-
-        /* 16 байт в ASCII */
-        for (uint32_t i = 0; i < 16; i++) {
-            if (off + i < limit) {
-                uint8_t c = data[off + i];
-                if (isprint(c)) {
-                    printf("%c", c);
-                } else {
-                    printf(".");
-                }
-            }
-        }
-        printf("\n");
     }
+    return buf;
+}
 
-    if (len > max) {
-        printf("  %s... (%u more bytes)%s\n",
-               COL(C_GRAY), len - max, RESET);
+static const char *ethertype_name(uint16_t t)
+{
+    switch (t) {
+    case 0x0800: return "IPv4";
+    case 0x0806: return "ARP";
+    case 0x86DD: return "IPv6";
+    case 0x8100: return "VLAN";
+    default:     return "ETH";
     }
 }
 
-/* =========================================================
- *  Полный вывод одного пакета
- * ========================================================= */
-void display_full(const struct packet *pkt)
+static void fmt_time(const struct timeval *tv, int with_date, char *buf, size_t n)
 {
-    char src_mac[18], dst_mac[18];
-    char src_ip[16],  dst_ip[16];
-    char flags_buf[64];
+    struct tm tmv;
+    time_t s = tv->tv_sec;
+    localtime_r(&s, &tmv);
+    size_t k = strftime(buf, n, with_date ? "%Y-%m-%d %H:%M:%S" : "%H:%M:%S", &tmv);
+    snprintf(buf + k, n - k, ".%06ld", (long)tv->tv_usec);
+}
 
-    mac_to_str(pkt->src_mac, src_mac, sizeof(src_mac));
-    mac_to_str(pkt->dst_mac, dst_mac, sizeof(dst_mac));
-    ip_to_str(pkt->src_ip, src_ip, sizeof(src_ip));
-    ip_to_str(pkt->dst_ip, dst_ip, sizeof(dst_ip));
+static uint16_t src_port(const packet_t *p)
+{ return p->ip.protocol == IPPROTO_TCP_N ? p->l4.tcp.src_port : p->l4.udp.src_port; }
+static uint16_t dst_port(const packet_t *p)
+{ return p->ip.protocol == IPPROTO_TCP_N ? p->l4.tcp.dst_port : p->l4.udp.dst_port; }
 
-    /* Время */
-    char timebuf[64];
-    struct tm tm;
-    localtime_r(&pkt->timestamp.tv_sec, &tm);
-    snprintf(timebuf, sizeof(timebuf),
-             "%04d-%02d-%02d %02d:%02d:%02d.%06ld",
-             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-             tm.tm_hour, tm.tm_min, tm.tm_sec,
-             (long)pkt->timestamp.tv_usec);
-
-    /* Заголовок */
-    printf("\n%s==================== Packet #%04u ====================%s\n",
-           COL(C_BOLD), pkt->id, RESET);
-    printf("%s  Time: %s  Total length: %u bytes%s\n",
-           COL(C_GRAY), timebuf, pkt->length, RESET);
-
-    /* Ethernet */
-    printf("\n%sEthernet:%s\n", COL(C_BOLD), RESET);
-    printf("  Source MAC:       %s%s%s\n", COL(C_CYAN), src_mac, RESET);
-    printf("  Destination MAC:  %s%s%s\n", COL(C_CYAN), dst_mac, RESET);
-    printf("  EtherType:        %s0x%04x%s (%s)\n",
-           COL(C_GRAY), pkt->ether_type, RESET,
-           pkt->ether_type == ETHERTYPE_IPV4 ? "IPv4" :
-           pkt->ether_type == ETHERTYPE_ARP  ? "ARP"  :
-           pkt->ether_type == ETHERTYPE_IPV6 ? "IPv6" : "unknown");
-
-    /* IP */
-    printf("\n%sIPv4:%s\n", COL(C_BOLD), RESET);
-    printf("  Source IP:        %s%s%s\n", COL(C_CYAN), src_ip, RESET);
-    printf("  Destination IP:   %s%s%s\n", COL(C_CYAN), dst_ip, RESET);
-    printf("  Protocol:         %s%s (%u)%s\n",
-           COL(C_GREEN), proto_to_str(pkt->ip_protocol), pkt->ip_protocol, RESET);
-    printf("  TTL:              %u\n", pkt->ttl);
-    printf("  Total Length:     %u\n", pkt->ip_total_length);
-
-    /* TCP / UDP */
-    if (pkt->ip_protocol == IPPROTO_TCP_NUM) {
-        tcp_flags_to_str(pkt->tcp_flags, flags_buf, sizeof(flags_buf));
-        printf("\n%sTCP:%s\n", COL(C_BOLD), RESET);
-        printf("  Source Port:      %s%u%s\n", COL(C_GREEN), pkt->src_port, RESET);
-        printf("  Destination Port: %s%u%s\n", COL(C_GREEN), pkt->dst_port, RESET);
-        printf("  Flags:            %s[%s]%s\n",
-               COL(C_MAGENTA), flags_buf, RESET);
-    } else if (pkt->ip_protocol == IPPROTO_UDP_NUM) {
-        printf("\n%sUDP:%s\n", COL(C_BOLD), RESET);
-        printf("  Source Port:      %s%u%s\n", COL(C_BLUE), pkt->src_port, RESET);
-        printf("  Destination Port: %s%u%s\n", COL(C_BLUE), pkt->dst_port, RESET);
-    }
-
-    /* Payload */
-    if (pkt->payload != NULL && pkt->payload_length > 0) {
-        printf("\n%sPayload (%u bytes):%s\n",
-               COL(C_BOLD), pkt->payload_length, RESET);
-        hexdump(pkt->payload, pkt->payload_length, MAX_PAYLOAD_PREVIEW);
+/* Краткая строка: отсутствующие поля заменяются прочерком, особенности отмечаются пометками */
+size_t console_format_line(const packet_t *p, char *buf, size_t n)
+{
+    char ts[40], a[24], b[24], port_a[8], port_b[8], flags[96], marks[96] = "";
+    size_t len = 0;
+    fmt_time(&p->timestamp, 0, ts, sizeof(ts));
+    const char *proto, *col = C_GREEN;
+    if (p->layers & LAYER_IP) {
+        proto = proto_to_str(p->ip.protocol);
+        ip_to_str(p->ip.src_addr, a, sizeof(a));
+        ip_to_str(p->ip.dst_addr, b, sizeof(b));
+        if (p->layers & LAYER_L4) {
+            snprintf(port_a, sizeof(port_a), "%u", src_port(p));
+            snprintf(port_b, sizeof(port_b), "%u", dst_port(p));
+        } else { strcpy(port_a, "-"); strcpy(port_b, "-"); }
     } else {
-        printf("\n%sNo payload%s\n", COL(C_GRAY), RESET);
+        proto = ethertype_name(p->eth.ether_type);
+        mac_to_str(p->eth.src_mac, a, sizeof(a));
+        mac_to_str(p->eth.dst_mac, b, sizeof(b));
+        port_a[0] = port_b[0] = '\0';
     }
+    flags[0] = '\0';
+    if ((p->layers & LAYER_L4) && p->ip.protocol == IPPROTO_TCP_N) {
+        char f[40];
+        tcp_flags_to_str(p->l4.tcp.flags, f, sizeof(f));
+        snprintf(flags, sizeof(flags), " %s[%s]%s", C_PINK, f, C_RESET);
+    }
+    if (p->flags & PKT_NOT_IPV4)   strncat(marks, " (not IPv4)", sizeof(marks) - strlen(marks) - 1);
+    if (p->flags & PKT_FRAGMENT)   strncat(marks, " (fragment)", sizeof(marks) - strlen(marks) - 1);
+    if (p->flags & PKT_FRAG_FIRST) strncat(marks, " (first fragment)", sizeof(marks) - strlen(marks) - 1);
+    if (p->flags & PKT_TRUNCATED)  strncat(marks, " (truncated)", sizeof(marks) - strlen(marks) - 1);
+    unsigned plen = (p->layers & LAYER_IP) ? p->ip.total_len : p->orig_len;
 
-    printf("%s======================================================%s\n",
-           COL(C_BOLD), RESET);
+    if (p->layers & LAYER_IP)
+        len = (size_t)snprintf(buf, n, "%s[#%u]%s %s%s%s %s%-5s%s %s%s:%s%s -> %s%s:%s%s%s%s len=%u\n",
+                C_GRAY, p->number, C_RESET, C_GRAY, ts, C_RESET, col, proto, C_RESET,
+                C_CYAN, a, port_a, C_RESET, C_CYAN, b, port_b, C_RESET, flags, marks, plen);
+    else
+        len = (size_t)snprintf(buf, n, "%s[#%u]%s %s%s%s %s%-5s%s %s%s -> %s%s%s%s len=%u\n",
+                C_GRAY, p->number, C_RESET, C_GRAY, ts, C_RESET, col, proto, C_RESET,
+                C_CYAN, a, b, C_RESET, flags, marks, plen);
+    return len < n ? len : n - 1;
+}
+
+/* Полный блок: заголовки, признаки, шестнадцатеричный дамп и ASCII полезной нагрузки */
+size_t console_format_block(const packet_t *p, char *buf, size_t n)
+{
+    size_t len = 0;
+    char ts[48], a[24], b[24];
+#define ADD(...) do { if (len < n) { int w_ = snprintf(buf + len, n - len, __VA_ARGS__); \
+                      if (w_ > 0) len += (size_t)w_; } } while (0)
+    fmt_time(&p->timestamp, 1, ts, sizeof(ts));
+    ADD("\n%s==================== Packet #%u ====================%s\n", C_BOLD, p->number, C_RESET);
+    ADD("  %sTime: %s  Total length: %u bytes", C_GRAY, ts, p->orig_len);
+    if (p->flags & PKT_TRUNCATED) ADD(" (captured %u, truncated)", p->caplen);
+    ADD("%s\n\nEthernet:\n", C_RESET);
+    ADD("  Source MAC:       %s%s%s\n", C_CYAN, mac_to_str(p->eth.src_mac, a, sizeof(a)), C_RESET);
+    ADD("  Destination MAC:  %s%s%s\n", C_CYAN, mac_to_str(p->eth.dst_mac, b, sizeof(b)), C_RESET);
+    ADD("  EtherType:        %s0x%04x%s (%s)\n", C_GRAY, p->eth.ether_type, C_RESET, ethertype_name(p->eth.ether_type));
+    if (p->flags & PKT_NOT_IPV4) ADD("  Note:             network protocol is not IPv4, higher layers are not parsed\n");
+
+    if (p->layers & LAYER_IP) {
+        ADD("\nIPv4:\n");
+        ADD("  Source IP:        %s%s%s\n", C_CYAN, ip_to_str(p->ip.src_addr, a, sizeof(a)), C_RESET);
+        ADD("  Destination IP:   %s%s%s\n", C_CYAN, ip_to_str(p->ip.dst_addr, b, sizeof(b)), C_RESET);
+        ADD("  Protocol:         %s%s%s (%u)\n", C_GREEN, proto_to_str(p->ip.protocol), C_RESET, p->ip.protocol);
+        ADD("  TTL:              %u\n", p->ip.ttl);
+        ADD("  Total Length:     %u\n", p->ip.total_len);
+        if (p->flags & PKT_FRAGMENT)
+            ADD("  Fragment:         offset %u (no transport header)\n", (p->ip.flags_frag & 0x1FFF) * 8u);
+        else if (p->flags & PKT_FRAG_FIRST)
+            ADD("  Fragment:         first fragment, more fragments follow\n");
+    }
+    if (p->layers & LAYER_L4) {
+        ADD("\n%s:\n", proto_to_str(p->ip.protocol));
+        ADD("  Source Port:      %s%u%s\n", C_GREEN, src_port(p), C_RESET);
+        ADD("  Destination Port: %s%u%s\n", C_GREEN, dst_port(p), C_RESET);
+        if (p->ip.protocol == IPPROTO_TCP_N) {
+            char f[40];
+            ADD("  Flags:            %s[%s]%s\n", C_PINK, tcp_flags_to_str(p->l4.tcp.flags, f, sizeof(f)), C_RESET);
+        } else {
+            ADD("  Length:           %u\n", p->l4.udp.length);
+        }
+        if (p->app_proto != APP_NONE) ADD("  Application:      %s\n", app_proto_name(p->app_proto));
+    } else if (p->flags & PKT_ICMP) {
+        ADD("\nICMP:\n  Ports:            -\n");
+    }
+    if (p->payload_len > 0 && p->payload_off < p->caplen) {
+        unsigned plen = p->payload_len;
+        unsigned shown = plen < PAYLOAD_PREVIEW ? plen : PAYLOAD_PREVIEW;
+        ADD("\nPayload (%u bytes):\n", plen);
+        for (unsigned off = 0; off < shown; off += 16) {
+            ADD("  %04x  ", off);
+            for (unsigned i = 0; i < 16; i++) {
+                if (off + i < shown) ADD("%02x ", p->data[p->payload_off + off + i]);
+                else ADD("   ");
+                if (i == 7) ADD(" ");
+            }
+            ADD(" ");
+            for (unsigned i = 0; i < 16 && off + i < shown; i++) {
+                uint8_t ch = p->data[p->payload_off + off + i];
+                ADD("%c", (ch >= 32 && ch < 127) ? ch : '.');
+            }
+            ADD("\n");
+        }
+        if (plen > shown) ADD("  ... (%u more bytes)\n", plen - shown);
+    }
+    ADD("%s====================================================%s\n", C_BOLD, C_RESET);
+#undef ADD
+    return len < n ? len : n - 1;
+}
+
+int console_print(console_t *c, const char *text)
+{
+    int rc = 0;
+    pthread_mutex_lock(&c->lock);
+    if (!atomic_load_explicit(&c->available, memory_order_acquire)) {
+        rc = -1;
+    } else if (fputs(text, stdout) == EOF || fflush(stdout) == EOF) {
+        atomic_store_explicit(&c->available, 0, memory_order_release);                           /* Е1: вывод отключается */
+        rc = -1;
+    }
+    pthread_mutex_unlock(&c->lock);
+    return rc;
+}
+
+void console_pause(console_t *c)  { atomic_store_explicit(&c->paused, 1, memory_order_release); }
+void console_resume(console_t *c) { atomic_store_explicit(&c->paused, 0, memory_order_release); }
+
+int console_prompt_number(console_t *c, uint32_t *number)
+{
+    char line[64];
+    uint32_t last = console_last_number(c);
+    if (last == 0) printf("Enter packet ID, or 0 to resume: ");
+    else           printf("Enter packet ID (1-%u), or 0 to resume: ", last);
+    fflush(stdout);
+    if (!fgets(line, sizeof(line), stdin)) { *number = 0; return 0; }
+    char *end;
+    long v = strtol(line, &end, 10);
+    while (*end == ' ' || *end == '\t') end++;
+    if (end == line || (*end != '\n' && *end != '\0') || v < 0 || v > 0x7FFFFFFFL) return -1;
+    *number = (uint32_t)v;
+    return 1;
 }

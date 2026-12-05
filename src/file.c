@@ -1,82 +1,60 @@
 #include "file.h"
+
+#include <fcntl.h>
 #include <string.h>
-#include <arpa/inet.h>
+#include <unistd.h>
 
-/* Константы формата PCAP */
-#define PCAP_MAGIC          0xa1b2c3d4
-#define PCAP_VERSION_MAJOR  2
-#define PCAP_VERSION_MINOR  4
-#define PCAP_SNAPLEN        65535
-#define PCAP_NETWORK_ETHERNET 1
-
-/* Структуры для записи в файл (Little-Endian на x86) */
-struct pcap_global_header {
-    uint32_t magic;
-    uint16_t version_major;
-    uint16_t version_minor;
-    int32_t  thiszone;
-    uint32_t sigfigs;
-    uint32_t snaplen;
-    uint32_t network;
-} __attribute__((packed));
-
-struct pcap_packet_header {
-    uint32_t ts_sec;
-    uint32_t ts_usec;
-    uint32_t incl_len;  /* Сколько байт записано */
-    uint32_t orig_len;  /* Полная длина пакета */
-} __attribute__((packed));
-
-FILE *pcap_open_write(const char *filename)
+int file_open(file_t *f, const char *path)
 {
-    FILE *fp = fopen(filename, "wb");
-    if (!fp) {
-        perror("fopen");
-        return NULL;
-    }
-
-    struct pcap_global_header gh;
-    gh.magic         = PCAP_MAGIC;
-    gh.version_major = PCAP_VERSION_MAJOR;
-    gh.version_minor = PCAP_VERSION_MINOR;
-    gh.thiszone      = 0;
-    gh.sigfigs       = 0;
-    gh.snaplen       = PCAP_SNAPLEN;
-    gh.network       = PCAP_NETWORK_ETHERNET;
-
-    if (fwrite(&gh, sizeof(gh), 1, fp) != 1) {
-        perror("fwrite global header");
-        fclose(fp);
-        return NULL;
-    }
-    fflush(fp);
-
-    return fp;
-}
-
-int pcap_write_packet(FILE *fp, const struct packet *pkt)
-{
-    if (!fp || !pkt || !pkt->raw_data) return -1;
-
-    struct pcap_packet_header ph;
-    ph.ts_sec   = (uint32_t)pkt->timestamp.tv_sec;
-    ph.ts_usec  = (uint32_t)pkt->timestamp.tv_usec;
-    ph.incl_len = pkt->raw_length;
-    ph.orig_len = pkt->raw_length;
-
-    if (fwrite(&ph, sizeof(ph), 1, fp) != 1) {
-        return -1;
-    }
-    if (fwrite(pkt->raw_data, pkt->raw_length, 1, fp) != 1) {
-        return -1;
-    }
-
-    /* Сбрасываем буфер, чтобы при падении программы данные не потерялись */
-    fflush(fp);
+    memset(f, 0, sizeof(*f));
+    f->flush_period = 100;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    f->fp = fdopen(fd, "wb");
+    if (!f->fp) { close(fd); return -1; }
     return 0;
 }
 
-void pcap_close(FILE *fp)
+int file_write_header(file_t *f)
 {
-    if (fp) fclose(fp);
+    pcap_file_header h = { PCAP_MAGIC, PCAP_VERSION_MAJOR, PCAP_VERSION_MINOR, 0, 0,
+                           MAX_PACKET_SIZE, PCAP_LINKTYPE_ETHERNET };
+    if (fwrite(&h, sizeof(h), 1, f->fp) != 1) return -1;
+    f->header_written = 1;
+    return fflush(f->fp) == 0 ? 0 : -1;
+}
+
+void file_make_record(const packet_t *p, pcap_rec_header *rh)
+{
+    rh->ts_sec = (uint32_t)p->timestamp.tv_sec;
+    rh->ts_usec = (uint32_t)p->timestamp.tv_usec;
+    rh->incl_len = p->caplen;
+    rh->orig_len = p->orig_len ? p->orig_len : p->caplen;
+}
+
+int file_write_record(file_t *f, const pcap_rec_header *rh, const uint8_t *data)
+{
+    if (fwrite(rh, sizeof(*rh), 1, f->fp) != 1) return -1;
+    if (rh->incl_len && fwrite(data, 1, rh->incl_len, f->fp) != rh->incl_len) return -1;
+    if (++f->since_flush >= f->flush_period) {
+        f->since_flush = 0;
+        if (fflush(f->fp) != 0) return -1;
+    }
+    return 0;
+}
+
+int file_flush(file_t *f)
+{
+    return f->fp ? fflush(f->fp) : 0;
+}
+
+int file_close(file_t *f)
+{
+    int rc = 0;
+    if (f->fp) {
+        if (fflush(f->fp) != 0) rc = -1;
+        if (fclose(f->fp) != 0) rc = -1;
+        f->fp = NULL;
+    }
+    return rc;
 }

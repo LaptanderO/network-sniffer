@@ -4,7 +4,7 @@
 
 CC       = gcc
 CFLAGS   = -Wall -Wextra -Wpedantic -std=c11 -D_GNU_SOURCE
-LDFLAGS  =
+LDFLAGS  += -pthread
 
 DEBUG_CFLAGS = -g -O0 -DDEBUG
 
