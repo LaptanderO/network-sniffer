@@ -11,6 +11,8 @@ int main(void)
     p.caplen = p.orig_len = 64;
     p.timestamp.tv_sec = 1700000000; p.timestamp.tv_usec = 123456;
     memset(p.data, 0x5A, p.caplen);
+    FILE *old = fopen(path, "w");               /* файл уже существует с широкими правами */
+    if (old) { fclose(old); chmod(path, 0644); }
     ASSERT_EQ_INT(file_open(&f, path), 0, "file opens");
     ASSERT_EQ_INT(file_write_header(&f), 0, "pcap global header written");
     file_make_record(&p, &rh);

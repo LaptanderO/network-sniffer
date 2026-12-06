@@ -78,6 +78,7 @@ int buffer_set_number(ring_buffer_t *rb, uint32_t slot, const packet_t *orig, ui
     if (s->number == 0 && s->caplen == orig->caplen &&
         s->timestamp.tv_sec == orig->timestamp.tv_sec &&
         s->timestamp.tv_usec == orig->timestamp.tv_usec) {
+        *s = *orig;                          /* в истории хранится разобранный пакет */
         s->number = number;
         rc = 0;
     }

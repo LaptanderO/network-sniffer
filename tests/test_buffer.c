@@ -19,9 +19,11 @@ int main(void)
     ASSERT_TRUE(buffer_is_full(rb) == 0, "buffer not full at two of three");
     ASSERT_EQ_INT(buffer_extract(rb, &out, &slot), 1, "packet extracted");
     ASSERT_EQ_INT(out.data[0], 0xA1, "first packet data preserved");
+    out.layers = LAYER_IP;                       /* поля, заполняемые парсером */
     ASSERT_EQ_INT(buffer_set_number(rb, slot, &out, 1), 0, "packet number stored");
     ASSERT_EQ_INT(buffer_find(rb, 1, &out), 1, "packet found by number");
     ASSERT_EQ_INT(out.data[0], 0xA1, "found packet data preserved");
+    ASSERT_EQ_INT(out.layers, LAYER_IP, "parsed fields kept in history");
 
     p.data[0] = 0xA3; p.timestamp.tv_sec = 3; buffer_add(rb, &p);
     p.data[0] = 0xA4; p.timestamp.tv_sec = 4; buffer_add(rb, &p);

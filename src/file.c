@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int file_open(file_t *f, const char *path)
@@ -10,6 +11,8 @@ int file_open(file_t *f, const char *path)
     f->flush_period = 100;
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return -1;
+    struct stat info;                       /* права уже существующего файла open() не меняет */
+    if (fstat(fd, &info) != 0 || (S_ISREG(info.st_mode) && fchmod(fd, 0600) != 0)) { close(fd); return -1; }
     f->fp = fdopen(fd, "wb");
     if (!f->fp) { close(fd); return -1; }
     return 0;

@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <net/if_arp.h>
 #include <linux/if_packet.h>
 #include <net/ethernet.h>
 #include <net/if.h>
@@ -85,12 +86,18 @@ int capture_read(capture_t *c, packet_t *out, int timeout_ms)
     if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return CAP_READ_IFDOWN;
 
     static __thread uint8_t frame[65536];
-    ssize_t n = recvfrom(c->sock_fd, frame, sizeof(frame), 0, NULL, NULL);
+    struct sockaddr_ll from;
+    socklen_t from_len = sizeof(from);
+    memset(&from, 0, sizeof(from));
+    ssize_t n = recvfrom(c->sock_fd, frame, sizeof(frame), 0, (struct sockaddr *)&from, &from_len);
     if (n < 0) {
         if (errno == EINTR || errno == EAGAIN) return CAP_READ_TIMEOUT;
         if (errno == ENETDOWN || errno == ENXIO || errno == ENODEV) return CAP_READ_IFDOWN;
         return CAP_READ_ERROR;
     }
+    /* на петлевом интерфейсе кадр приходит дважды: при отправке и при приёме */
+    if (from.sll_hatype == ARPHRD_LOOPBACK && from.sll_pkttype == PACKET_OUTGOING)
+        return CAP_READ_TIMEOUT;
     memset(out, 0, offsetof(packet_t, data));
     gettimeofday(&out->timestamp, NULL);
     out->orig_len = (uint32_t)n;

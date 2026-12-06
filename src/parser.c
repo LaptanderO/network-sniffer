@@ -40,6 +40,7 @@ int parser_l4(packet_t *p, uint32_t l4_off)
         memcpy(&p->l4.tcp, p->data + l4_off, sizeof(tcp_hdr));
         hl4 = (uint32_t)(p->l4.tcp.data_off >> 4) * 4;       /* с учётом опций TCP */
         if (hl4 < sizeof(tcp_hdr) || !parser_check_length(p, l4_off + hl4)) return PARSE_ERR_L4;
+        if (ntohs(p->ip.total_len) < (l4_off - ETH_HLEN) + hl4) return PARSE_ERR_L4;
         p->layers |= LAYER_L4;
         break;
     }
@@ -47,6 +48,8 @@ int parser_l4(packet_t *p, uint32_t l4_off)
         if (!parser_check_length(p, l4_off + sizeof(udp_hdr))) return PARSE_ERR_L4;
         memcpy(&p->l4.udp, p->data + l4_off, sizeof(udp_hdr));
         if (ntohs(p->l4.udp.length) < sizeof(udp_hdr)) return PARSE_ERR_L4;
+        if (!(p->flags & PKT_FRAG_FIRST) &&
+            ntohs(p->l4.udp.length) > ntohs(p->ip.total_len) - (l4_off - ETH_HLEN)) return PARSE_ERR_L4;
         hl4 = sizeof(udp_hdr);
         p->layers |= LAYER_L4;
         break;

@@ -15,11 +15,11 @@ static int proto_number(const char *name)
 int filter_check_conditions(const config_t *cfg, char *err, size_t errlen)
 {
     if (cfg->filter_proto[0] && proto_number(cfg->filter_proto) < 0) {
-        snprintf(err, errlen, "недопустимый протокол '%s' (допустимо: tcp, udp, icmp)", cfg->filter_proto);
+        snprintf(err, errlen, "unknown protocol '%s' (use tcp, udp or icmp)", cfg->filter_proto);
         return -1;
     }
     if (cfg->filter_port && cfg->filter_proto[0] && !strcmp(cfg->filter_proto, "icmp")) {
-        snprintf(err, errlen, "условие по порту неприменимо к протоколу icmp");
+        snprintf(err, errlen, "a port condition cannot be used with icmp");
         return -1;
     }
     return 0;

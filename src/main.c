@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "buffer.h"
@@ -139,7 +140,8 @@ static void *capture_thread(void *arg)
 {
     app_t *a = arg;
     packet_t pkt;
-    int warned_full = 0, tick = 0;
+    int warned_full = 0;
+    time_t last_check = time(NULL);
     while (!atomic_load_explicit(&a->cap.interrupted, memory_order_relaxed) && (a->cfg.packet_limit <= 0 || a->st.captured < (uint64_t)a->cfg.packet_limit)) {
         int rc = capture_read(&a->cap, &pkt, POLL_TIMEOUT_MS);
         if (rc == CAP_READ_PACKET) {
@@ -158,12 +160,14 @@ static void *capture_thread(void *arg)
             log_message("socket read error: %s", strerror(errno));
             break;
         }
-        if (++tick >= 1000 / POLL_TIMEOUT_MS) {            /* А5: потери в буфере ядра */
-            tick = 0;
+        if (time(NULL) != last_check) {                    /* А5: потери в буфере ядра */
+            last_check = time(NULL);
             uint32_t d = capture_kernel_drops(&a->cap);
             if (d) log_warning("the kernel dropped %u packets (socket buffer overflow)", d);
         }
     }
+    uint32_t rest = capture_kernel_drops(&a->cap);
+    if (rest) log_warning("the kernel dropped %u packets (socket buffer overflow)", rest);
     buffer_close(a->rb);                                  /* Парсер дочитает остаток Буфера */
     return NULL;
 }

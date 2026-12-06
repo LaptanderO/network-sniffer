@@ -44,6 +44,17 @@ static void test_short_and_malformed(void)
     ASSERT_EQ_INT(parser_parse(&p), PARSE_ERR_IP, "invalid IPv4 header rejected");
 }
 
+static void test_bad_lengths(void)
+{
+    packet_t p;
+    make_tcp_packet(&p);
+    p.data[17] = 30; /* total_len меньше заголовков IP + TCP */
+    ASSERT_EQ_INT(parser_parse(&p), PARSE_ERR_L4, "TCP header beyond IP length rejected");
+    make_tcp_packet(&p);
+    p.data[23] = 17; p.data[38] = 0x00; p.data[39] = 0x40; /* UDP length 64 > 20 */
+    ASSERT_EQ_INT(parser_parse(&p), PARSE_ERR_L4, "UDP length beyond IP length rejected");
+}
+
 static void test_non_ipv4(void)
 {
     packet_t p;
@@ -57,8 +68,10 @@ static void test_non_ipv4(void)
 
 int main(void)
 {
+    printf("Running: test_parser\n");
     test_tcp();
     test_short_and_malformed();
     test_non_ipv4();
+    test_bad_lengths();
     TEST_SUMMARY();
 }
